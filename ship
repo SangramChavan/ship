@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# ship: commit, pull, PR, deploy and merge the current project in one step.
+#
+#   ship "what changed"      the whole run
+#   ship                     same, when everything is already committed
+#   ship -n "what changed"   show what would happen, change nothing
+#   ship -y "what changed"   do not ask before starting
+#   ship --no-deploy "..."   everything but the deploy (runs the tests)
+#
+# Order: commit, pull the latest main in, push the branch, open a pull request,
+# deploy (the project's script runs its own checks), save any deploy records,
+# merge the pull request, pull main back down. A failed step stops everything
+# after it, so a PR is only merged once its code passed. Never force-pushes.
+#
+# Works from any branch or worktree. On main itself it makes a ship/... branch
+# for the pull request and returns to main afterwards. An open pull request for
+# the branch is reused. It does not wait for GitHub's own checks. Without the
+# GitHub CLI (gh) or a GitHub remote there is no PR: it pushes to main directly.
+#
+# Deploy command, first match wins:
+#   1. git config ship.deploy "<command>"   (set once per project)
+#   2. scripts/deploy.sh --production       (if the script has that flag)
+#   3. npm run deploy
+# With none, or --no-deploy, it runs `npm test` (if there is one) instead.
+set -euo pipefail
+
+die() { echo "✘ $*" >&2; exit 1; }
+step() { echo; echo "==> $*"; }
+
+DRY=false; YES=false; DEPLOY=true; MSG=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -n|--dry-run) DRY=true ;;
+    -y|--yes) YES=true ;;
+    --no-deploy) DEPLOY=false ;;
+    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    -*) die "Unknown option: $1 (see ship --help)" ;;
+    *) [[ -z "$MSG" ]] || die "Put the message in quotes."; MSG="$1" ;;
+  esac
+  shift
+done
+
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die "Not inside a git project."
+cd "$ROOT"
+GIT_DIR_PATH="$(git rev-parse --absolute-git-dir)"
+for f in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
+  [[ ! -e "$GIT_DIR_PATH/$f" ]] || die "A merge or rebase is unfinished here. Finish it first."
+done
+git remote get-url origin >/dev/null 2>&1 || die "This project has no 'origin' remote."
+
+step "Fetching the latest"
+git fetch -q origin
+BASE="$(git symbolic-ref --short -q refs/remotes/origin/HEAD || true)"
+BASE="${BASE#origin/}"; BASE="${BASE:-main}"
+git rev-parse -q --verify "origin/$BASE" >/dev/null || die "origin/$BASE does not exist."
+
+# Files that usually hold secrets must never be committed by a blanket add.
+refuse_secrets() {
+  local bad
+  bad="$(git status --porcelain -uall | grep -v '^ \{0,1\}D' | cut -c4- | grep -E '(^|/)(\.env(\..+)?|\.dev\.vars|credentials\.json|id_(rsa|ed25519)|[^/]+\.(pem|p12|key))$' | grep -vE '\.(example|sample|template)$' || true)"
+  [[ -z "$bad" ]] || die "These look like secrets, so nothing was committed. Add them to .gitignore:
+$bad"
+}
+
+DEPLOY_CMD=""
+if [[ "$DEPLOY" == true ]]; then
+  DEPLOY_CMD="$(git config --get ship.deploy || true)"
+  if [[ -z "$DEPLOY_CMD" && -f scripts/deploy.sh ]] && grep -q -- '--production)' scripts/deploy.sh; then
+    DEPLOY_CMD="bash scripts/deploy.sh --production"
+  elif [[ -z "$DEPLOY_CMD" && -f package.json ]] && node -e 'process.exit(require("./package.json").scripts?.deploy?0:1)' 2>/dev/null; then
+    DEPLOY_CMD="npm run deploy"
+  fi
+fi
+TEST_CMD=""
+if [[ -z "$DEPLOY_CMD" && -f package.json ]] && node -e 'process.exit(require("./package.json").scripts?.test?0:1)' 2>/dev/null; then
+  TEST_CMD="npm test"
+fi
+
+USE_PR=false
+if [[ "$(git remote get-url origin)" == *github.com* ]] && command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+  USE_PR=true
+fi
+BRANCH="$(git symbolic-ref --short -q HEAD || true)"
+
+CHANGES="$(git status --porcelain)"
+AHEAD="$(git rev-list --count "origin/$BASE..HEAD")"
+BEHIND="$(git rev-list --count "HEAD..origin/$BASE")"
+[[ -z "$CHANGES" ]] || refuse_secrets
+if [[ -n "$CHANGES" && -z "$MSG" ]]; then
+  git status --short | head -20
+  die "There are uncommitted changes. Say what changed: ship \"your message\""
+fi
+
+echo "  Project:  $(basename "$ROOT")  (branch ${BRANCH:-detached})"
+echo "  Commit:   $([[ -n "$CHANGES" ]] && echo "$(wc -l <<<"$CHANGES" | tr -d ' ') changed file(s): $MSG" || echo "nothing new")"
+[[ -z "$CHANGES" ]] || { head -15 <<<"$CHANGES" | sed 's/^/              /'; }
+echo "  Pull:     $BEHIND new commit(s) from $BASE"
+echo "  Merge:    into $BASE $([[ "$USE_PR" == true ]] && echo "through a pull request" || echo "directly (no GitHub PR available)"), plus $AHEAD earlier commit(s)"
+echo "  Deploy:   ${DEPLOY_CMD:-no${TEST_CMD:+ (runs $TEST_CMD)}}"
+[[ "$DRY" == false ]] || { echo; echo "Dry run: nothing was changed."; exit 0; }
+
+if [[ "$YES" == false ]]; then
+  [[ -t 0 ]] || die "Not running in a terminal. Add -y to go ahead without asking."
+  read -r -p "Ship it? [y/N] " answer
+  [[ "$answer" == [yY]* ]] || die "Stopped. Nothing was changed."
+fi
+
+# One ship at a time per project, across all its worktrees.
+LOCK="$(cd "$(git rev-parse --git-common-dir)" && pwd)/ship.lock"
+mkdir "$LOCK" 2>/dev/null || die "Another ship is running for this project. If not, run: rmdir '$LOCK'"
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+
+HOME_BRANCH=""
+if [[ "$USE_PR" == true && ( -z "$BRANCH" || "$BRANCH" == "$BASE" ) ]]; then
+  HOME_BRANCH="$BRANCH"
+  BRANCH="ship/$(date +%Y%m%d-%H%M%S)"
+  git switch -q -c "$BRANCH"
+fi
+
+# Pushes the branch and makes sure it has an open pull request (PR_URL).
+PR_URL=""
+open_pr() {
+  [[ "$USE_PR" == true && "$(git rev-list --count "origin/$BASE..HEAD")" != 0 ]] || return 0
+  git push -q -u origin "HEAD:refs/heads/$BRANCH" || die "Could not push $BRANCH: GitHub has commits on it that you don't. Pull them, then run ship again."
+  [[ -z "$PR_URL" ]] || return 0
+  PR_URL="$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json url -q '.[0].url')"
+  if [[ -z "$PR_URL" ]]; then
+    PR_URL="$(gh pr create --base "$BASE" --head "$BRANCH" --title "${MSG:-$(git log -1 --no-merges --format=%s)}" \
+      --body "$(git log --no-merges --reverse --format='- %s' "origin/$BASE..HEAD")" | tail -1)"
+  fi
+  echo "  $PR_URL"
+}
+
+if [[ -n "$CHANGES" ]]; then
+  step "Committing"
+  git add -A
+  git commit -q -m "$MSG"
+fi
+
+if [[ "$BEHIND" != 0 ]]; then
+  step "Pulling the latest $BASE"
+  if ! git merge -q --no-edit "origin/$BASE"; then
+    git merge --abort
+    die "Your changes conflict with $BASE. They are committed on your branch; merge by hand, then run ship again."
+  fi
+fi
+
+[[ "$USE_PR" == false ]] || step "Pull request"
+open_pr
+
+if [[ -n "$DEPLOY_CMD" ]]; then
+  # A worktree has no .dev.vars (it is git-ignored). Borrow only the smoke-test
+  # settings from the main checkout; anything already set wins.
+  MAIN_CHECKOUT="$(git worktree list --porcelain | sed -n '1s/^worktree //p')"
+  if [[ ! -f .dev.vars && -f "$MAIN_CHECKOUT/.dev.vars" ]]; then
+    while IFS='=' read -r key value; do
+      value="${value%$'\r'}"
+      if [[ "$value" == \"*\" || "$value" == \'*\' ]]; then value="${value:1:${#value}-2}"; fi
+      [[ -n "${!key:-}" ]] || export "$key=$value"
+    done < <(grep -E '^SMOKE_[A-Z_]+=' "$MAIN_CHECKOUT/.dev.vars" || true)
+  fi
+  step "Deploying: $DEPLOY_CMD"
+  bash -c "$DEPLOY_CMD" </dev/null || die "Deploy stopped. $BASE was not updated and your work is committed on this branch.
+  Read the output above: if it failed AFTER 'Deployment complete', the new version may already be live."
+elif [[ -n "$TEST_CMD" ]]; then
+  step "Testing: $TEST_CMD"
+  $TEST_CMD </dev/null || die "Tests failed. $BASE was not updated; your work is committed on this branch."
+fi
+
+# The tree was clean before the deploy, so anything here was written by it.
+if [[ -n "$(git status --porcelain)" ]]; then
+  step "Saving deploy records"
+  refuse_secrets
+  git add -A
+  git commit -q -m "docs: record deploy of $(git rev-parse --short HEAD)"
+fi
+
+LIVE="${DEPLOY_CMD:+ The deploy IS live.}"
+if [[ "$USE_PR" == false ]]; then
+  step "Updating $BASE"
+  git push -q origin "HEAD:$BASE" || die "Could not update $BASE: it probably moved meanwhile.$LIVE Run: ship"
+elif [[ "$(git rev-list --count "origin/$BASE..HEAD")" != 0 ]]; then
+  open_pr
+  step "Merging the pull request"
+  # A merge commit (not a squash) keeps the deployed commit's id in main.
+  gh pr merge "$PR_URL" --merge --match-head-commit "$(git rev-parse HEAD)" || die "GitHub did not merge it.$LIVE Merge it there: $PR_URL"
+fi
+
+step "Pulling $BASE"
+git fetch -q origin
+if [[ -n "$HOME_BRANCH" ]]; then
+  git switch -q "$HOME_BRANCH"
+fi
+git merge -q --ff-only "origin/$BASE"
+if [[ -n "$HOME_BRANCH" ]]; then
+  git branch -q -d "$BRANCH"
+  git push -q origin --delete "$BRANCH" 2>/dev/null || true
+fi
+echo "✓ Shipped to $BASE${DEPLOY_CMD:+ and deployed}. ${PR_URL}"
