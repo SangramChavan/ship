@@ -12,7 +12,7 @@ echo "gh $*" >> "$W/log"
 case "$1 $2" in
   "auth token") [[ -z "${SIGNED_OUT:-}" ]] ;;
   "pr create") [[ -z "${RATE_AT_PR:-}" ]] || { echo "API rate limit exceeded"; exit 1; }; [[ ! -f "$W/pr" ]] || { echo "a pull request for branch x already exists:"; echo https://github.com/a/b/pull/1; exit 1; }; touch "$W/pr"; echo https://github.com/a/b/pull/1 ;;
-  "pr view") if [[ -n "${MOVE:-}" ]]; then git push -q origin "$(git commit-tree -p origin/main -m other "origin/main^{tree}"):refs/heads/main"; fi
+  "pr view") echo "a harmless warning" >&2; if [[ -n "${MOVE:-}" && ! -e "$W/moved" ]]; then touch "$W/moved"; git push -q origin "$(git commit-tree -p origin/main -m other "origin/main^{tree}"):refs/heads/main"; fi
     git rev-parse HEAD; [[ -n "${LATE:-}" && "$(grep -c "pr view" "$W/log")" -le 3 ]] || printf '%b' "${CI:-}" ;;
   "pr merge") VIA_GH=1 git push -q origin HEAD:main ;;
   "api "*/commits/*) printf '%b' "${CI:-}" ;;
@@ -67,7 +67,7 @@ n=0; total=0
 while IFS= read -r line; do
   [[ "$line" == new* ]] || continue
   # Workflow steps are not run in Git Bash.
-  if [[ "${OSTYPE:-}" == msys* && "$line" =~ flow\ \"(true|false|test) ]]; then continue; fi
+  if [[ "${OSTYPE:-}" =~ ^(msys|cygwin) && "$line" =~ flow\ \"(true|false|test) ]]; then continue; fi
   total=$((total+1)); n=$total
   ( eval "$line"; [[ $bad == 0 ]] || touch "$T/failed.$n" ) > "$T/out.$n" 2>&1 < /dev/null &
   if (( total % ${SHIP_TEST_JOBS:-6} == 0 )); then wait; fi

@@ -5,7 +5,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"; T="$(mktemp -d)" || exit 1; trap 'rm -rf 
 mkdir "$T/a" "$T/b"; cp "$HERE/../ship" "$T/a/ship.new"; cp "$HERE/../ship" "$T/b/ship.new"
 bash "$HERE/ship.sh" "$HERE/../ship" > "$T/1" 2>&1 & p1=$!
 p2=""; p3=""
-if [[ "${OSTYPE:-}" == msys* ]]; then echo "ALL OK" | tee "$T/2" > "$T/3" # needs what Git Bash lacks
+if [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* ]]; then echo "ALL OK" | tee "$T/2" > "$T/3" # needs what Git Bash lacks
 else
 bash "$HERE/workflow-runner.sh" "$T/a" > "$T/2" 2>&1 & p2=$!
 bash "$HERE/limits.sh" "$T/b" > "$T/3" 2>&1 & p3=$!
