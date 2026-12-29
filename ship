@@ -5,29 +5,37 @@
 #   ship                     same, when everything is already committed
 #   ship -n "what changed"   show what would happen, change nothing
 #   ship -y "what changed"   do not ask before starting
-#   ship --no-deploy "..."   everything but the deploy (runs the tests)
+#   ship --no-deploy "..."   everything but the deploy
+#   ship --check             only run the project's GitHub checks, change nothing
+#   ship --no-checks "..."   skip those checks
 #
-# Order: commit, pull the latest main in, push the branch, open a pull request,
-# deploy (the project's script runs its own checks), save any deploy records,
-# merge the pull request, pull main back down. A failed step stops everything
-# after it, so a PR is only merged once its code passed. Never force-pushes.
+# Order: commit, pull the latest main in, run the project's GitHub checks on this
+# Mac, push the branch, open a pull request, deploy (the project's script runs
+# its own checks), save any deploy records, merge the pull request, pull main
+# back down. A failed step stops everything after it, so a PR is only merged
+# once its code passed. Never force-pushes.
 #
 # Works from any branch or worktree. On main itself it makes a ship/... branch
 # for the pull request and returns to main afterwards. An open pull request for
-# the branch is reused. It does not wait for GitHub's own checks. Without the
-# GitHub CLI (gh) or a GitHub remote there is no PR: it pushes to main directly.
+# the branch is reused. Without the GitHub CLI (gh) or a GitHub remote there is
+# no PR: it pushes to main directly.
 #
 # Deploy command, first match wins:
 #   1. git config ship.deploy "<command>"   (set once per project)
 #   2. scripts/deploy.sh --production       (if the script has that flag)
 #   3. npm run deploy
-# With none, or --no-deploy, it runs `npm test` (if there is one) instead.
+#
+# Checks: the steps of .github/workflows that GitHub runs for pull requests, in
+# a clean copy under ~/.cache/ship (safe to delete). GitHub's own runs are not
+# waited for. Steps that need Linux, Windows, GitHub's secrets or several systems
+# are listed as NOT checked. This Mac is not Linux, so a pass here is no proof
+# for Linux. With no such checks and no deploy it runs `npm test` instead.
 #
 # When GitHub hits a limit, the work happens on this computer instead:
 #   - gh's API rate limit: pushes to main directly, without a pull request.
 #   - GitHub Actions refuses to start jobs (billing or spending limit), or the
 #     API limit above: for a project that GitHub normally deploys, runs
-#       git config ship.localCheck  "<command>"   before merging (default: npm test)
+#       git config ship.localCheck  "<command>"   before merging, after the checks above
 #       git config ship.localDeploy "<command>"   after merging, on the new main
 #     Without ship.localDeploy nothing is deployed here. A check that really
 #     fails on GitHub is not a limit and never starts a deploy from here.
@@ -36,12 +44,14 @@ set -euo pipefail
 die() { echo "✘ $*" >&2; exit 1; }
 step() { echo; echo "==> $*"; }
 
-DRY=false; YES=false; DEPLOY=true; MSG=""
+DRY=false; YES=false; DEPLOY=true; CHECKS=true; ONLY_CHECK=false; MSG=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -n|--dry-run) DRY=true ;;
     -y|--yes) YES=true ;;
     --no-deploy) DEPLOY=false ;;
+    --no-checks) CHECKS=false ;;
+    --check) ONLY_CHECK=true; CHECKS=true ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     -*) die "Unknown option: $1 (see ship --help)" ;;
     *) [[ -z "$MSG" ]] || die "Put the message in quotes."; MSG="$1" ;;
@@ -49,12 +59,179 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+# GitHub's checks, run on this Mac in a clean copy of the last commit.
+#   github_checks list <project>        what would run; exit 3 when nothing can
+#   github_checks run <copy> <logfile>  run it, stop at the first failure
+github_checks() {
+  ruby - "$@" <<'RUBY'
+require 'yaml'
+MODE, DIR, LOG = ARGV
+STDOUT.sync = true
+# Set up by hand on this Mac, or of no use here.
+KNOWN = %r{\Aactions/(checkout|setup-\w+|cache|upload-artifact)@}
+SKIP = {
+  /\$\{\{|GITHUB_/ => 'needs values from GitHub',
+  /\b(sudo|apt|apt-get)\b/ => 'needs Linux',
+  /\bpip3? install\b|\bnpm (i|install) (-g|--global)\b/ => 'would install things on this Mac',
+  /\bgh \w|\bgit push\b|\b(npm|cargo) publish\b|\bwrangler\b.*\b(deploy|publish)\b/ => 'would publish something',
+}
+def map_of(v) v.is_a?(Hash) ? v : {} end
+def triggers(y)
+  on = y.key?('on') ? y['on'] : y[true] # YAML reads a bare `on` as true
+  on.is_a?(Hash) ? on.keys : Array(on)
+end
+def job_reason(job, skipped)
+  return 'uses a shared workflow' if job['uses']
+  return "only runs if #{job['if']}" if job['if']
+  return 'runs on several systems' if map_of(job['strategy'])['matrix']
+  return 'needs Windows' if job['runs-on'].to_s =~ /windows/
+  return 'needs a container or service' if job['container'] || job['services']
+  'needs a job that is skipped' if (Array(job['needs']) & skipped).any?
+end
+
+plan = []; notes = []
+Dir[File.join(DIR, '.github/workflows/*.{yml,yaml}')].sort.each do |file|
+  name = File.basename(file)
+  begin
+    y = YAML.safe_load(File.read(file), aliases: true)
+  rescue StandardError, SyntaxError => e
+    abort "Cannot read #{name}: #{e.message}"
+  end
+  abort "Cannot read #{name}: it is not a workflow" unless y.is_a?(Hash)
+  # Only pull request checks: a push workflow may deploy for real.
+  next unless triggers(y).include?('pull_request')
+  skipped = []
+  map_of(y['jobs']).each do |id, job|
+    if (why = job_reason(job, skipped))
+      skipped << id
+      notes << "#{name} / #{id}: #{why}"
+      next
+    end
+    Array(job['steps']).each do |step|
+      if step['uses']
+        want = map_of(step['with'])['node-version'].to_s[/\d+/]
+        have = `node -v 2>/dev/null`[/\d+/] if want
+        notes << "#{id}: GitHub uses Node #{want}, this Mac has #{have || 'none'}" if want && want != have
+        notes << "#{id}: #{step['uses']}" unless step['uses'] =~ KNOWN
+        next
+      end
+      run = step['run'].to_s.strip
+      env = [y, job, step].map { |x| map_of(x['env']) }.reduce(:merge)
+      dir = step['working-directory'] || map_of(map_of(job['defaults'])['run'])['working-directory'] ||
+            map_of(map_of(y['defaults'])['run'])['working-directory'] || '.'
+      shell = step['shell'] || 'bash'
+      why = step['if'] ? "only runs if #{step['if']}" : nil
+      why ||= "uses #{shell}" unless %w[bash sh].include?(shell)
+      why ||= SKIP.find { |pattern, _| "#{run} #{env.values.join(' ')} #{dir}" =~ pattern }&.last
+      if why
+        notes << "#{id}: #{run.lines.first.to_s.strip[0, 80]} (#{why})"
+      else
+        plan << { job: "#{name}/#{id}", run: run, env: env.map { |k, v| [k.to_s, v.to_s] }.to_h, dir: dir }
+      end
+    end
+  end
+end
+
+if MODE == 'list'
+  plan.each { |s| puts "              #{s[:run].lines.first.strip[0, 100]}" }
+end
+notes.uniq.each { |n| puts "              #{n.include?(': GitHub uses Node') ? 'Note' : 'NOT checked'}: #{n}" }
+exit 3 if plan.empty?
+exit if MODE == 'list'
+
+trap('TERM') { raise Interrupt }
+shared = { 'CI' => 'true' }
+job = nil
+plan.each_with_index do |step, i|
+  if step[:job] != job # every job starts from a clean copy, as on GitHub
+    job = step[:job]
+    system('git', '-C', DIR, 'reset', '-q', '--hard') or abort 'Could not clean the copy.'
+    system('git', '-C', DIR, 'clean', '-ffdxq', '-e', 'node_modules', '-e', 'target') or abort 'Could not clean the copy.'
+    shared.delete('RUSTUP_TOOLCHAIN')
+  end
+  run = step[:run]
+  # `rustup default` would change Rust for the whole Mac. Choose it for these steps only.
+  if (rust = run[/\brustup default (\S+)/, 1])
+    installed = `rustc +stable --version 2>/dev/null`[/\d+\.\d+\.\d+/]
+    shared = shared.merge('RUSTUP_TOOLCHAIN' => rust == installed ? 'stable' : rust)
+    run = run.gsub(/(&&\s*)?\brustup default \S+/, '').gsub(/\brustup toolchain install #{Regexp.escape(rust)}(?=\s|$)/, "rustup toolchain install #{shared['RUSTUP_TOOLCHAIN']} --no-self-update")
+    run = 'true' if rust == installed && run =~ /\A\s*rustup toolchain install [^&;|\n]*\z/
+  end
+  print "  [#{i + 1}/#{plan.size}] #{step[:run].lines.first.strip[0, 90]} ... "
+  start = Time.now
+  at = File.exist?(LOG) ? File.size(LOG) : 0
+  # Own process group, so servers a step leaves behind are stopped with it.
+  pid = spawn(shared.merge(step[:env]), 'bash', '-eo', 'pipefail', '-c', run,
+              chdir: File.join(DIR, step[:dir]), in: '/dev/null', out: [LOG, 'a'], err: [:child, :out], pgroup: true)
+  begin
+    ok = Process.wait2(pid).last.success?
+  ensure
+    begin Process.kill('TERM', -pid); rescue Errno::ESRCH, Errno::EPERM; end
+  end
+  puts "#{ok ? 'ok' : 'FAILED'} (#{(Time.now - start).round} s)"
+  next if ok
+  puts File.binread(LOG, nil, at).to_s.scrub.lines.last(40)
+  exit 1
+end
+RUBY
+}
+
+# Runs them on HEAD. The copy keeps its build folders, so later runs are faster.
+run_github_checks() {
+  local cache copy free
+  cache="$HOME/.cache/ship/$(basename "$ROOT")-$(cd "$(git rev-parse --git-common-dir)" && pwd | shasum | cut -c1-8)"
+  copy="$cache/copy"
+  mkdir -p "$cache"
+  free="$(df -g "$cache" | awk 'NR==2 {print $4}')"
+  [[ "$free" -ge 8 ]] || die "Only $free GB free. The checks need about 8 GB."
+  [[ -d "$copy/.git" ]] || git clone -q --no-checkout "$ROOT" "$copy"
+  git -C "$copy" fetch -q "$ROOT" HEAD
+  git -C "$copy" checkout -q --force --detach "$(git rev-parse HEAD)"
+  : > "$cache/checks.log"
+  github_checks run "$copy" "$cache/checks.log" || die "A check failed, so nothing was pushed, deployed or merged. Full output: $cache/checks.log"
+}
+
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die "Not inside a git project."
 cd "$ROOT"
 GIT_DIR_PATH="$(git rev-parse --absolute-git-dir)"
 for f in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
   [[ ! -e "$GIT_DIR_PATH/$f" ]] || die "A merge or rebase is unfinished here. Finish it first."
 done
+
+# Sets RUN_CHECKS, and CHECK_PLAN to the list of what runs and what cannot.
+plan_checks() {
+  local code=0
+  RUN_CHECKS=false; CHECK_PLAN=""
+  [[ "$CHECKS" == true ]] && compgen -G '.github/workflows/*.y*ml' >/dev/null || return 0
+  command -v ruby >/dev/null || die "The checks need ruby. Use --no-checks to go without them."
+  CHECK_PLAN="$(github_checks list "$ROOT")" || code=$?
+  case "$code" in
+    0) RUN_CHECKS=true ;;
+    3) ;;
+    *) die "The GitHub checks could not be read." ;;
+  esac
+}
+plan_checks
+
+# One ship at a time per project, across all its worktrees.
+take_lock() {
+  LOCK="$(cd "$(git rev-parse --git-common-dir)" && pwd)/ship.lock"
+  mkdir "$LOCK" 2>/dev/null || die "Another ship is running for this project. If not, run: rmdir '$LOCK'"
+  trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+}
+
+if [[ "$ONLY_CHECK" == true ]]; then
+  [[ "$RUN_CHECKS" == true ]] || die "This project has no GitHub checks that can run here.${CHECK_PLAN:+
+$CHECK_PLAN}"
+  [[ "$DRY" == false ]] || { echo "$CHECK_PLAN"; exit 0; }
+  [[ -z "$(git status --porcelain)" ]] || echo "  Uncommitted changes are not included: this checks the last commit."
+  take_lock
+  step "Running GitHub's checks on this Mac ($(git rev-parse --short HEAD))"
+  run_github_checks
+  echo "✓ Checks passed. Nothing was pushed."
+  exit 0
+fi
+
 git remote get-url origin >/dev/null 2>&1 || die "This project has no 'origin' remote."
 
 step "Fetching the latest"
@@ -86,7 +263,7 @@ if [[ "$DEPLOY" == true && -z "$DEPLOY_CMD" ]]; then
   LOCAL_CHECK="$(git config --get ship.localCheck || true)"
 fi
 TEST_CMD=""
-if [[ -z "$DEPLOY_CMD" && -f package.json ]] && node -e 'process.exit(require("./package.json").scripts?.test?0:1)' 2>/dev/null; then
+if [[ -z "$DEPLOY_CMD" && "$RUN_CHECKS" == false && -f package.json ]] && node -e 'process.exit(require("./package.json").scripts?.test?0:1)' 2>/dev/null; then
   TEST_CMD="npm test"
 fi
 
@@ -115,8 +292,10 @@ echo "  Commit:   $([[ -n "$CHANGES" ]] && echo "$(wc -l <<<"$CHANGES" | tr -d '
 [[ -z "$CHANGES" ]] || { head -15 <<<"$CHANGES" | sed 's/^/              /'; }
 echo "  Pull:     $BEHIND new commit(s) from $BASE"
 echo "  Merge:    into $BASE $([[ "$USE_PR" == true ]] && echo "through a pull request" || echo "directly (no GitHub PR available)"), plus $AHEAD earlier commit(s)"
+echo "  Checks:   $([[ "$RUN_CHECKS" == true ]] && echo "GitHub's checks, on this Mac:" || echo "no GitHub checks to run")"
+[[ -z "$CHECK_PLAN" ]] || echo "$CHECK_PLAN"
 echo "  Deploy:   ${DEPLOY_CMD:-no${TEST_CMD:+ (runs $TEST_CMD)}}"
-[[ -z "$LOCAL_DEPLOY" ]] || echo "  If GitHub hits a limit, from here: ${LOCAL_CHECK:-$TEST_CMD}; then $LOCAL_DEPLOY"
+[[ -z "$LOCAL_DEPLOY" ]] || echo "  If GitHub hits a limit, from here: ${LOCAL_CHECK:-${TEST_CMD:-the checks above}}; then $LOCAL_DEPLOY"
 [[ "$DRY" == false ]] || { echo; echo "Dry run: nothing was changed."; exit 0; }
 
 if [[ "$YES" == false ]]; then
@@ -125,10 +304,7 @@ if [[ "$YES" == false ]]; then
   [[ "$answer" == [yY]* ]] || die "Stopped. Nothing was changed."
 fi
 
-# One ship at a time per project, across all its worktrees.
-LOCK="$(cd "$(git rev-parse --git-common-dir)" && pwd)/ship.lock"
-mkdir "$LOCK" 2>/dev/null || die "Another ship is running for this project. If not, run: rmdir '$LOCK'"
-trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+take_lock
 
 HOME_BRANCH=""
 if [[ "$USE_PR" == true && ( -z "$BRANCH" || "$BRANCH" == "$BASE" ) ]]; then
@@ -206,6 +382,16 @@ if [[ "$BEHIND" != 0 ]]; then
     git merge --abort
     die "Your changes conflict with $BASE. They are committed on your branch; merge by hand, then run ship again."
   fi
+  plan_checks # the pull may have brought other checks
+fi
+
+# With nothing new to merge they still run before a local deploy that has no check of its own.
+if [[ "$RUN_CHECKS" == true ]] && [[ "$(git rev-list --count "origin/$BASE..HEAD")" != 0 || ( -n "$LOCAL_DEPLOY" && -z "$LOCAL_CHECK" ) ]]; then
+  step "Running GitHub's checks on this Mac"
+  run_github_checks
+  CHECKED="$(git rev-parse HEAD)"
+  git fetch -q origin
+  [[ "$(git rev-list --count "HEAD..origin/$BASE")" == 0 ]] || die "$BASE changed while the checks ran. Nothing was pushed; run ship again."
 fi
 
 [[ "$USE_PR" == false ]] || step "Pull request"
