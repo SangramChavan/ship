@@ -13,9 +13,9 @@ case "$1 $2" in
   "auth token") [[ -z "${SIGNED_OUT:-}" ]] ;;
   "pr create") [[ -z "${RATE_AT_PR:-}" ]] || { echo "API rate limit exceeded"; exit 1; }; [[ ! -f "$W/pr" ]] || { echo "a pull request for branch x already exists:"; echo https://github.com/a/b/pull/1; exit 1; }; touch "$W/pr"; echo https://github.com/a/b/pull/1 ;;
   "pr view") echo "a harmless warning" >&2; if [[ -n "${MOVE:-}" && ! -e "$W/moved" ]]; then touch "$W/moved"; git push -q origin "$(git commit-tree -p origin/main -m other "origin/main^{tree}"):refs/heads/main"; fi
-    git rev-parse HEAD; [[ -n "${LATE:-}" && "$(grep -c "pr view" "$W/log")" -le 3 ]] || printf '%b' "${CI:-}" ;;
+    git rev-parse HEAD; [[ -n "${LATE:-}" && "$(grep -c "pr view" "$W/log")" -le 3 ]] || printf '%b' "${ROWS:-}" ;;
   "pr merge") VIA_GH=1 git push -q origin HEAD:main ;;
-  "api "*/commits/*) printf '%b' "${CI:-}" ;;
+  "api "*/commits/*) printf '%b' "${ROWS:-}" ;;
   "api "*) [[ "$2" == *check-runs/9* ]] && echo "The job was not started because recent account payments have failed"; exit 0 ;;
 esac
 E
@@ -85,8 +85,8 @@ new "rate limit at the PR"; git config ship.check true; RATE_AT_PR=1 ship msg; m
 new "rate limit, only GitHub could check"; flow "sudo true"; RATE_AT_PR=1 ship msg; stopped; says "no tests here"
 new "main only accepts pull requests"; printf '#!/bin/sh\nwhile read -r _ _ r; do [ "$r" != refs/heads/%s ] || [ -n "$VIA_GH" ] || exit 1; done\n' main > "$W/github.com/a/b.git/hooks/pre-receive"; chmod +x "$W/github.com/a/b.git/hooks/pre-receive"; ship msg; merged; did "pr merge"
 new "open pull request is reused"; git switch -qc feat; touch "$W/pr"; ship msg; merged; says "pull/1"
-new "nothing can run here: waits for GitHub"; flow "sudo true"; CI="FAILURE|$JOB/1|ci\n" ship msg; stopped; says "checks failed"
-new "passed here: does not wait"; flow "true"; CI="FAILURE|$JOB/1|ci\n" ship msg; merged; didnt "pr view"
+new "nothing can run here: waits for GitHub"; flow "sudo true"; ROWS="FAILURE|$JOB/1|ci\n" ship msg; stopped; says "checks failed"
+new "passed here: does not wait"; flow "true"; ROWS="FAILURE|$JOB/1|ci\n" ship msg; merged; didnt "pr view"
 new "nested project"; git init -q in; (cd in && git commit -q --allow-empty -m x); ship msg; stopped; says "Other git projects"
 new "secret name .env"; mkdir -p sub; echo x > ".env"; ship msg; stopped; says ".env"
 new "secret name .dev.vars.production"; mkdir -p sub; echo x > ".dev.vars.production"; ship msg; stopped; says ".dev.vars.production"
@@ -99,20 +99,20 @@ new "secret text"; echo "k = 'AKIA""ABCDEFGHIJKLMNOP'" > conf.js; ship msg; stop
 new "secret in an earlier commit"; echo x > .env; git add .env; git commit -qm e; git rm -q .env; git commit -qm gone; ship msg; stopped; says "Earlier commits"
 new "secret text in an earlier commit"; echo "AKIA""ABCDEFGHIJKLMNOP" > c.js; git add c.js; git commit -qm e; git rm -q c.js; git commit -qm gone; ship msg; stopped; says "c.js"
 new "examples and allowed files pass"; echo x > .env.example; echo x > pub.pem; git config ship.allowSecret pub.pem; ship msg; merged
-new "GitHub check passes"; CI="SUCCESS|$JOB/1|ci\n" ship --wait msg; merged; says "passed: ci"
-new "GitHub check fails"; CI="FAILURE|$JOB/1|ci\n" ship --wait msg; stopped; says "checks failed"
-new "other service fails"; CI="FAILURE|https://dash.cloudflare.com/x|Workers Builds\n" ship --wait msg; stopped
-new "billing block, tests here"; git config ship.check true; CI="FAILURE|$JOB/9|ci\nSUCCESS|https://x|scan\n" ship --wait msg; merged; says "billing"
-new "billing block, no tests here"; flow "sudo true"; CI="FAILURE|$JOB/9|ci\n" ship msg; stopped; says "no tests here"
-new "billing block plus a real failure"; git config ship.check true; CI="FAILURE|$JOB/9|ci\nFAILURE|$JOB/1|lint\n" ship --wait msg; stopped
-new "billing block uses the local deploy"; git config ship.localCheck true; git config ship.localDeploy "echo local-deploy"; CI="FAILURE|$JOB/9|ci\n" ship msg; merged; says "and deployed"
-new "cancelled, replaced by a passing run"; CI="CANCELLED|$JOB/1|ci\nSUCCESS|$JOB/2|ci\n" ship --wait msg; merged
-new "cancelled"; CI="CANCELLED|$JOB/1|ci\n" ship --wait msg; stopped
-new "never finishes"; git config ship.checkTimeout 1; CI="PENDING|$JOB/1|ci\n" SHIP_POLL_SECONDS=1 ship --wait msg; stopped; says "Still waiting"
-new "skip checks"; git config ship.check false; CI="FAILURE|$JOB/1|ci\n" ship --no-checks msg; merged; says "checks were skipped"
+new "GitHub check passes"; ROWS="SUCCESS|$JOB/1|ci\n" ship --wait msg; merged; says "passed: ci"
+new "GitHub check fails"; ROWS="FAILURE|$JOB/1|ci\n" ship --wait msg; stopped; says "checks failed"
+new "other service fails"; ROWS="FAILURE|https://dash.cloudflare.com/x|Workers Builds\n" ship --wait msg; stopped
+new "billing block, tests here"; git config ship.check true; ROWS="FAILURE|$JOB/9|ci\nSUCCESS|https://x|scan\n" ship --wait msg; merged; says "billing"
+new "billing block, no tests here"; flow "sudo true"; ROWS="FAILURE|$JOB/9|ci\n" ship msg; stopped; says "no tests here"
+new "billing block plus a real failure"; git config ship.check true; ROWS="FAILURE|$JOB/9|ci\nFAILURE|$JOB/1|lint\n" ship --wait msg; stopped
+new "billing block uses the local deploy"; git config ship.localCheck true; git config ship.localDeploy "echo local-deploy"; ROWS="FAILURE|$JOB/9|ci\n" ship msg; merged; says "and deployed"
+new "cancelled, replaced by a passing run"; ROWS="CANCELLED|$JOB/1|ci\nSUCCESS|$JOB/2|ci\n" ship --wait msg; merged
+new "cancelled"; ROWS="CANCELLED|$JOB/1|ci\n" ship --wait msg; stopped
+new "never finishes"; git config ship.checkTimeout 1; ROWS="PENDING|$JOB/1|ci\n" SHIP_POLL_SECONDS=1 ship --wait msg; stopped; says "Still waiting"
+new "skip checks"; git config ship.check false; ROWS="FAILURE|$JOB/1|ci\n" ship --no-checks msg; merged; says "checks were skipped"
 new "main moves while GitHub checks"; git config ship.deploy 'touch d'; MOVE=1 ship --wait msg; t "should stop" '[[ $RC != 0 && ! -e d ]]'; says "moved while"
 new "main moves while checking here"; git config ship.check 'git push -q origin "$(git commit-tree -p origin/main -m other "origin/main^{tree}"):refs/heads/main"'; ship msg; t "should stop" '[[ $RC != 0 ]]'; didnt "pr create"
-new "rerun deploys again after a failed local deploy"; git config ship.check true; git config ship.localDeploy false; CI="FAILURE|$JOB/9|ci\n" ship msg; t "deploy fails" '[[ $RC != 0 ]]'; git config ship.localDeploy "touch ../d"; CI="FAILURE|$JOB/9|ci\n" ship; ok; t "deployed" '[[ -e ../d ]]'
+new "rerun deploys again after a failed local deploy"; git config ship.check true; git config ship.localDeploy false; ROWS="FAILURE|$JOB/9|ci\n" ship msg; t "deploy fails" '[[ $RC != 0 ]]'; git config ship.localDeploy "touch ../d"; ROWS="FAILURE|$JOB/9|ci\n" ship; ok; t "deployed" '[[ -e ../d ]]'
 new "found configs are only listed"; mkdir w; echo 'name = "other-site"' > w/wrangler.toml; commit_all; ship msg; merged; says "w/wrangler.toml"; didnt "wrangler deploy"
 new "two Workers"; worker one; worker two; git config ship.url https://one.test; ship msg; merged; says "one.test"; says "rollback old-1"; did "curl"; didnt "pr merge --squash"
 new "signed out of Cloudflare"; worker one; CF_OUT=1 ship msg; stopped; didnt "pr create"
@@ -129,14 +129,14 @@ new "dead lock"; mkdir .git/ship.lock; echo 999999 > .git/ship.lock/pid; ship ms
 new "from a feature branch"; git switch -qc feat; ship msg; merged; t "stays on it" '[[ "$(git branch --show-current)" == feat ]]'
 new "from a worktree"; git stash -q; git worktree add -q ../wt -b x; cd ../wt; echo 2 > a; ship msg; merged
 new "deploy records are saved"; git config ship.deploy 'echo rec > rec'; ship msg; merged; t "record on main" 'git show origin/main:rec >/dev/null'
-new "workflow steps pass here and on GitHub"; flow "test -f a"; CI="SUCCESS|$JOB/1|ci\n" ship --wait msg; merged; says "on this computer"; says "passed: ci"
+new "workflow steps pass here and on GitHub"; flow "test -f a"; ROWS="SUCCESS|$JOB/1|ci\n" ship --wait msg; merged; says "on this computer"; says "passed: ci"
 new "workflow step fails here"; flow "false"; ship msg; stopped; says "A check failed"; didnt "pr create"
-new "passes here, fails on GitHub"; flow "true"; CI="FAILURE|$JOB/1|ci\n" ship --wait msg; stopped; says "checks failed"
-new "billing block, workflow steps pass here"; flow "true"; CI="FAILURE|$JOB/9|ci\n" ship --wait msg; merged; says "billing"
+new "passes here, fails on GitHub"; flow "true"; ROWS="FAILURE|$JOB/1|ci\n" ship --wait msg; stopped; says "checks failed"
+new "billing block, workflow steps pass here"; flow "true"; ROWS="FAILURE|$JOB/9|ci\n" ship --wait msg; merged; says "billing"
 new "ship --check changes nothing"; flow "true"; commit_all; ship --check; ok; says "Checks passed"; didnt "pr create"; t "still uncommitted" '[[ -n "$(git status --porcelain)" ]]'
-new "no-checks keeps the guard of a local deploy"; git config ship.localCheck false; git config ship.localDeploy "touch d"; CI="FAILURE|$JOB/9|ci\n" ship --no-checks msg; stopped; t "not deployed" '[[ ! -e d ]]'
+new "no-checks keeps the guard of a local deploy"; git config ship.localCheck false; git config ship.localDeploy "touch d"; ROWS="FAILURE|$JOB/9|ci\n" ship --no-checks msg; stopped; t "not deployed" '[[ ! -e d ]]'
 new "limit at the PR uses the local check"; git config ship.localCheck false; git config ship.localDeploy "touch d"; RATE_AT_PR=1 ship msg; stopped
-new "slow Actions start is still seen, even with --no-checks"; git config ship.localDeploy "touch ../d"; LATE=1 SHIP_CI_START_SECONDS=20 SHIP_POLL_SECONDS=1 CI="FAILURE|$JOB/9|ci\n" ship --no-checks msg; ok; t "deployed" '[[ -e ../d ]]'
+new "slow Actions start is still seen, even with --no-checks"; git config ship.localDeploy "touch ../d"; LATE=1 SHIP_CI_START_SECONDS=20 SHIP_POLL_SECONDS=1 ROWS="FAILURE|$JOB/9|ci\n" ship --no-checks msg; ok; t "deployed" '[[ -e ../d ]]'
 new "found configs show where they point"; mkdir w; printf 'name = "other"\nroutes = ["other.test/*"]\n' > w/wrangler.toml; commit_all; ship msg; merged; says "other.test/*"
 SCENARIOS
 wait
