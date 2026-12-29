@@ -22,6 +22,15 @@
 #   2. scripts/deploy.sh --production       (if the script has that flag)
 #   3. npm run deploy
 # With none, or --no-deploy, it runs `npm test` (if there is one) instead.
+#
+# When GitHub hits a limit, the work happens on this computer instead:
+#   - gh's API rate limit: pushes to main directly, without a pull request.
+#   - GitHub Actions refuses to start jobs (billing or spending limit), or the
+#     API limit above: for a project that GitHub normally deploys, runs
+#       git config ship.localCheck  "<command>"   before merging (default: npm test)
+#       git config ship.localDeploy "<command>"   after merging, on the new main
+#     Without ship.localDeploy nothing is deployed here. A check that really
+#     fails on GitHub is not a limit and never starts a deploy from here.
 set -euo pipefail
 
 die() { echo "✘ $*" >&2; exit 1; }
@@ -71,14 +80,24 @@ if [[ "$DEPLOY" == true ]]; then
     DEPLOY_CMD="npm run deploy"
   fi
 fi
+LOCAL_DEPLOY=""; LOCAL_CHECK=""
+if [[ "$DEPLOY" == true && -z "$DEPLOY_CMD" ]]; then
+  LOCAL_DEPLOY="$(git config --get ship.localDeploy || true)"
+  LOCAL_CHECK="$(git config --get ship.localCheck || true)"
+fi
 TEST_CMD=""
 if [[ -z "$DEPLOY_CMD" && -f package.json ]] && node -e 'process.exit(require("./package.json").scripts?.test?0:1)' 2>/dev/null; then
   TEST_CMD="npm test"
 fi
 
+is_rate_limit() { grep -qi 'rate limit' <<<"$1"; }
+
 USE_PR=false
-if [[ "$(git remote get-url origin)" == *github.com* ]] && command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
-  USE_PR=true
+LIMITED=false   # GitHub hit a limit: check and deploy from this computer
+if [[ "$(git remote get-url origin)" == *github.com* ]] && command -v gh >/dev/null; then
+  if GH_OUT="$(gh auth status 2>&1)"; then USE_PR=true
+  elif is_rate_limit "$GH_OUT"; then LIMITED=true
+  fi
 fi
 BRANCH="$(git symbolic-ref --short -q HEAD || true)"
 
@@ -97,6 +116,7 @@ echo "  Commit:   $([[ -n "$CHANGES" ]] && echo "$(wc -l <<<"$CHANGES" | tr -d '
 echo "  Pull:     $BEHIND new commit(s) from $BASE"
 echo "  Merge:    into $BASE $([[ "$USE_PR" == true ]] && echo "through a pull request" || echo "directly (no GitHub PR available)"), plus $AHEAD earlier commit(s)"
 echo "  Deploy:   ${DEPLOY_CMD:-no${TEST_CMD:+ (runs $TEST_CMD)}}"
+[[ -z "$LOCAL_DEPLOY" ]] || echo "  If GitHub hits a limit, from here: ${LOCAL_CHECK:-$TEST_CMD}; then $LOCAL_DEPLOY"
 [[ "$DRY" == false ]] || { echo; echo "Dry run: nothing was changed."; exit 0; }
 
 if [[ "$YES" == false ]]; then
@@ -117,16 +137,59 @@ if [[ "$USE_PR" == true && ( -z "$BRANCH" || "$BRANCH" == "$BASE" ) ]]; then
   git switch -q -c "$BRANCH"
 fi
 
+# Runs gh, output in GH_OUT. Returns 1 only for the API rate limit (then there is
+# no pull request from here on); any other failure stops with the message given.
+gh_try() {
+  local why="$1"; shift
+  if GH_OUT="$(gh "$@" 2>&1)"; then return 0; fi
+  is_rate_limit "$GH_OUT" || die "$why
+$GH_OUT"
+  echo "  GitHub's API limit is used up: updating $BASE directly instead."
+  LIMITED=true; USE_PR=false
+  return 1
+}
+
+# True when GitHub Actions refused to start the jobs for HEAD (billing or
+# spending limit). Jobs that started, whatever their result, are not a limit.
+actions_blocked() {
+  local sha runs id out i
+  sha="$(git rev-parse HEAD)"
+  for i in 1 2 3 4 5 6 7 8 9; do
+    runs="$(gh run list --commit "$sha" --json databaseId,status -q '.[] | "\(.databaseId) \(.status)"' 2>&1)" || { is_rate_limit "$runs"; return; }
+    while read -r id _; do
+      [[ -n "$id" ]] || continue
+      out="$(gh run view "$id" 2>&1 || true)"
+      if grep -qiE 'job was not started because.*(payments|spending limit|billing)' <<<"$out"; then return 0; fi
+    done <<<"$runs"
+    if [[ -n "$runs" ]] && ! grep -qv ' completed$' <<<"$runs"; then return 1; fi
+    sleep "${SHIP_POLL_SECONDS:-5}"
+  done
+  return 1
+}
+
+CHECKED=""   # the commit that passed the checks here
+run_checks() {
+  local cmd="$TEST_CMD"
+  if [[ "$LIMITED" == true && -n "$LOCAL_CHECK" ]]; then cmd="$LOCAL_CHECK"; fi
+  [[ -n "$cmd" ]] || return 0
+  step "Testing: $cmd"
+  bash -c "$cmd" </dev/null || die "Tests failed. $BASE was not updated; your work is committed on this branch."
+  CHECKED="$(git rev-parse HEAD)"
+}
+
 # Pushes the branch and makes sure it has an open pull request (PR_URL).
 PR_URL=""
 open_pr() {
   [[ "$USE_PR" == true && "$(git rev-list --count "origin/$BASE..HEAD")" != 0 ]] || return 0
   git push -q -u origin "HEAD:refs/heads/$BRANCH" || die "Could not push $BRANCH: GitHub has commits on it that you don't. Pull them, then run ship again."
   [[ -z "$PR_URL" ]] || return 0
-  PR_URL="$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json url -q '.[0].url')"
+  gh_try "Could not look for a pull request." pr list --head "$BRANCH" --base "$BASE" --state open --json url -q '.[0].url' || return 0
+  PR_URL="$(grep -oE 'https://[^ ]+/pull/[0-9]+' <<<"$GH_OUT" | tail -1 || true)"
   if [[ -z "$PR_URL" ]]; then
-    PR_URL="$(gh pr create --base "$BASE" --head "$BRANCH" --title "${MSG:-$(git log -1 --no-merges --format=%s)}" \
-      --body "$(git log --no-merges --reverse --format='- %s' "origin/$BASE..HEAD")" | tail -1)"
+    gh_try "Could not open a pull request." pr create --base "$BASE" --head "$BRANCH" --title "${MSG:-$(git log -1 --no-merges --format=%s)}" \
+      --body "$(git log --no-merges --reverse --format='- %s' "origin/$BASE..HEAD")" || return 0
+    PR_URL="$(grep -oE 'https://[^ ]+/pull/[0-9]+' <<<"$GH_OUT" | tail -1 || true)"
+    [[ -n "$PR_URL" ]] || die "GitHub gave no pull request link: $GH_OUT"
   fi
   echo "  $PR_URL"
 }
@@ -148,6 +211,16 @@ fi
 [[ "$USE_PR" == false ]] || step "Pull request"
 open_pr
 
+if [[ -n "$LOCAL_DEPLOY" && "$USE_PR" == true ]]; then
+  step "Checking that GitHub Actions can run"
+  if actions_blocked; then
+    LIMITED=true
+    echo "  It can't (GitHub limit): checking and deploying from this computer."
+  else
+    echo "  No limit found: GitHub checks and deploys $BASE."
+  fi
+fi
+
 if [[ -n "$DEPLOY_CMD" ]]; then
   # A worktree has no .dev.vars (it is git-ignored). Borrow only the smoke-test
   # settings from the main checkout; anything already set wins.
@@ -162,9 +235,8 @@ if [[ -n "$DEPLOY_CMD" ]]; then
   step "Deploying: $DEPLOY_CMD"
   bash -c "$DEPLOY_CMD" </dev/null || die "Deploy stopped. $BASE was not updated and your work is committed on this branch.
   Read the output above: if it failed AFTER 'Deployment complete', the new version may already be live."
-elif [[ -n "$TEST_CMD" ]]; then
-  step "Testing: $TEST_CMD"
-  $TEST_CMD </dev/null || die "Tests failed. $BASE was not updated; your work is committed on this branch."
+else
+  run_checks
 fi
 
 # The tree was clean before the deploy, so anything here was written by it.
@@ -176,14 +248,20 @@ if [[ -n "$(git status --porcelain)" ]]; then
 fi
 
 LIVE="${DEPLOY_CMD:+ The deploy IS live.}"
+WAS_LIMITED="$LIMITED"
+if [[ "$USE_PR" == true && "$(git rev-list --count "origin/$BASE..HEAD")" != 0 ]]; then
+  open_pr
+  if [[ "$USE_PR" == true ]]; then
+    step "Merging the pull request"
+    # A merge commit (not a squash) keeps the deployed commit's id in main.
+    gh_try "GitHub did not merge it.$LIVE Merge it there: $PR_URL" pr merge "$PR_URL" --merge --match-head-commit "$(git rev-parse HEAD)" || true
+  fi
+fi
 if [[ "$USE_PR" == false ]]; then
+  # The limit only showed up now, so the fuller local check has not run yet.
+  if [[ "$WAS_LIMITED" == false && "$LIMITED" == true && -n "$LOCAL_CHECK" ]]; then run_checks; fi
   step "Updating $BASE"
   git push -q origin "HEAD:$BASE" || die "Could not update $BASE: it probably moved meanwhile.$LIVE Run: ship"
-elif [[ "$(git rev-list --count "origin/$BASE..HEAD")" != 0 ]]; then
-  open_pr
-  step "Merging the pull request"
-  # A merge commit (not a squash) keeps the deployed commit's id in main.
-  gh pr merge "$PR_URL" --merge --match-head-commit "$(git rev-parse HEAD)" || die "GitHub did not merge it.$LIVE Merge it there: $PR_URL"
 fi
 
 step "Pulling $BASE"
@@ -195,5 +273,12 @@ git merge -q --ff-only "origin/$BASE"
 if [[ -n "$HOME_BRANCH" ]]; then
   git branch -q -d "$BRANCH"
   git push -q origin --delete "$BRANCH" 2>/dev/null || true
+fi
+if [[ "$LIMITED" == true && -n "$LOCAL_DEPLOY" ]]; then
+  # Deploy exactly what was tested, not a change someone else merged meanwhile.
+  [[ -n "$CHECKED" ]] && git diff --quiet "$CHECKED" HEAD || die "$BASE is updated but NOT deployed: it has changes that were not tested here. Run: ship"
+  step "Deploying from this computer: $LOCAL_DEPLOY"
+  bash -c "$LOCAL_DEPLOY" </dev/null || die "$BASE is updated, but the deploy failed. Read the output above, then run: ship"
+  DEPLOY_CMD="$LOCAL_DEPLOY"
 fi
 echo "✓ Shipped to $BASE${DEPLOY_CMD:+ and deployed}. ${PR_URL}"
