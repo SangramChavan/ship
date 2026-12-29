@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for ship. Everything happens in throwaway repositories with fake gh,
 # wrangler, npx and curl: nothing reaches GitHub or Cloudflare.
-#   bash ship.test.sh [path to ship]
+#   bash tests/ship.sh ship
 set -uo pipefail
 SHIP="$(cd "$(dirname "${1:-$0}")" && pwd)/$([[ -n "${1:-}" ]] && basename "$1" || echo ship)"
 T="$(mktemp -d)" || exit 1; T="$(cd "$T" && pwd -P)"; trap 'rm -rf "$T"' EXIT
@@ -45,7 +45,7 @@ new() { # new <name>: a fresh project with one uncommitted change
   echo 1 > a; git add a; git commit -qm init; git push -q origin HEAD:main; git remote set-head origin main; echo 2 > a; : > "$W/log"
 }
 ship() { # never outside the throwaway folder
-  [[ "$PWD" == "$T"/* && "$(git remote get-url origin)" == "$T"/* ]] || { echo "REFUSED: not a test repo"; exit 1; }
+  [[ "$(pwd -P)" == "$T"/* && "$(cd "$(git remote get-url origin)" && pwd -P)" == "$T"/* ]] || { echo "REFUSED: not a test repo"; exit 1; }
   OUT="$(bash "$SHIP" -y "$@" 2>&1)"; RC=$?
 }
 t() { if eval "$2"; then :; else bad=$((bad+1)); echo "✘ $NAME: $1"; sed 's/^/      /' <<<"$OUT"; fi; }
@@ -66,6 +66,8 @@ JOB='https://github.com/a/b/actions/runs/5/job'
 n=0; total=0
 while IFS= read -r line; do
   [[ "$line" == new* ]] || continue
+  # Workflow steps are not run in Git Bash.
+  if [[ "${OSTYPE:-}" == msys* && "$line" =~ flow\ \"(true|false|test) ]]; then continue; fi
   total=$((total+1)); n=$total
   ( eval "$line"; [[ $bad == 0 ]] || touch "$T/failed.$n" ) > "$T/out.$n" 2>&1 < /dev/null &
   if (( total % ${SHIP_TEST_JOBS:-6} == 0 )); then wait; fi
@@ -127,7 +129,7 @@ new "dead lock"; mkdir .git/ship.lock; echo 999999 > .git/ship.lock/pid; ship ms
 new "from a feature branch"; git switch -qc feat; ship msg; merged; t "stays on it" '[[ "$(git branch --show-current)" == feat ]]'
 new "from a worktree"; git stash -q; git worktree add -q ../wt -b x; cd ../wt; echo 2 > a; ship msg; merged
 new "deploy records are saved"; git config ship.deploy 'echo rec > rec'; ship msg; merged; t "record on main" 'git show origin/main:rec >/dev/null'
-new "workflow steps pass here and on GitHub"; flow "test -f a"; CI="SUCCESS|$JOB/1|ci\n" ship --wait msg; merged; says "on this Mac"; says "passed: ci"
+new "workflow steps pass here and on GitHub"; flow "test -f a"; CI="SUCCESS|$JOB/1|ci\n" ship --wait msg; merged; says "on this computer"; says "passed: ci"
 new "workflow step fails here"; flow "false"; ship msg; stopped; says "A check failed"; didnt "pr create"
 new "passes here, fails on GitHub"; flow "true"; CI="FAILURE|$JOB/1|ci\n" ship --wait msg; stopped; says "checks failed"
 new "billing block, workflow steps pass here"; flow "true"; CI="FAILURE|$JOB/9|ci\n" ship --wait msg; merged; says "billing"

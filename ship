@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+#
 # ship: commit, pull, PR, check, deploy and merge the current project in one step.
 #
 #   ship "what changed"      the whole run
@@ -11,7 +13,7 @@
 #   ship --no-checks "..."   no tests and no waiting for GitHub's (emergencies)
 #
 # Order: look for problems, commit, pull the latest main in, run the checks on this
-# Mac, push the branch, open a pull request, deploy, health-check, save any deploy
+# computer, push the branch, open a pull request, deploy, health-check, save any deploy
 # records, merge into main, pull main back down. A failed step stops everything
 # after it. Never force-pushes, never rolls back by itself.
 #
@@ -19,18 +21,21 @@
 # gh may ask it things. A normal run uses gh once, to open the pull request; the
 # merge is a push to main, after which GitHub marks the pull request merged. It
 # waits for GitHub's own checks only with --wait, or when the project has some and
-# nothing could be checked on this Mac.
+# nothing could be checked on this computer.
 #
 # Works from any branch or worktree. On main itself it makes a ship/... branch
 # for the pull request and returns to main afterwards. An open pull request for
 # the branch is reused. Without the GitHub CLI (gh) or a GitHub remote there is no
 # PR: it pushes to main directly.
 #
-# Checks on this Mac: the steps of .github/workflows that GitHub runs for pull
+# Checks on this computer: the steps of .github/workflows that GitHub runs for pull
 # requests, in a clean copy under ~/.cache/ship (safe to delete). Steps that need
-# Linux, Windows, GitHub's secrets or several systems are listed as NOT checked and
+# another system, administrator rights, GitHub's secrets or several systems are listed as NOT checked and
 # are left to GitHub (see --wait). ship.check runs as well; without either, the
 # project's usual test command does.
+#
+# Runs on macOS, Linux and Windows (Git Bash or WSL). Needs git; gh for pull
+# requests, ruby for the workflow steps (not in Git Bash), node for Cloudflare.
 #
 # Settings, all optional, once per project (git config <name> "<value>"):
 #   ship.check         test command            (default: found from the project type)
@@ -76,14 +81,14 @@ while [[ $# -gt 0 ]]; do
     --no-checks) CHECKS=false ;;
     --wait) WAIT=true ;;
     --check) ONLY_CHECK=true; CHECKS=true ;;
-    -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '4,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
     -*) die "Unknown option: $1 (see ship --help)" ;;
     *) [[ -z "$MSG" ]] || die "Put the message in quotes."; MSG="$1" ;;
   esac
   shift
 done
 
-# GitHub's checks, run on this Mac in a clean copy of the last commit.
+# GitHub's checks, run on this computer in a clean copy of the last commit.
 #   github_checks list <project>        what would run; exit 3 when nothing can
 #   github_checks run <copy> <logfile>  run it, stop at the first failure
 github_checks() {
@@ -91,12 +96,12 @@ github_checks() {
 require 'yaml'
 MODE, DIR, LOG = ARGV
 STDOUT.sync = true
-# Set up by hand on this Mac, or of no use here.
+# Set up by hand on this computer, or of no use here.
 KNOWN = %r{\Aactions/(checkout|setup-\w+|cache|upload-artifact)@}
 SKIP = {
   /\$\{\{|GITHUB_/ => 'needs values from GitHub',
-  /\b(sudo|apt|apt-get)\b/ => 'needs Linux',
-  /\bpip3? install\b|\bnpm (i|install) (-g|--global)\b/ => 'would install things on this Mac',
+  /\b(sudo|apt|apt-get)\b/ => 'needs administrator rights',
+  /\bpip3? install\b|\bnpm (i|install) (-g|--global)\b/ => 'would install things on this computer',
   /\bgh \w|\bgit push\b|\b(npm|cargo) publish\b|\bwrangler\b.*\b(deploy|publish)\b/ => 'would publish something',
 }
 def map_of(v) v.is_a?(Hash) ? v : {} end
@@ -109,6 +114,7 @@ def job_reason(job, skipped)
   return "only runs if #{job['if']}" if job['if']
   return 'runs on several systems' if map_of(job['strategy'])['matrix']
   return 'needs Windows' if job['runs-on'].to_s =~ /windows/
+  return 'needs macOS' if job['runs-on'].to_s =~ /macos/ && RUBY_PLATFORM !~ /darwin/
   return 'needs a container or service' if job['container'] || job['services']
   'needs a job that is skipped' if (Array(job['needs']) & skipped).any?
 end
@@ -135,7 +141,7 @@ Dir[File.join(DIR, '.github/workflows/*.{yml,yaml}')].sort.each do |file|
       if step['uses']
         want = map_of(step['with'])['node-version'].to_s[/\d+/]
         have = `node -v 2>/dev/null`[/\d+/] if want
-        notes << "#{id}: GitHub uses Node #{want}, this Mac has #{have || 'none'}" if want && want != have
+        notes << "#{id}: GitHub uses Node #{want}, this computer has #{have || 'none'}" if want && want != have
         notes << "#{id}: #{step['uses']}" unless step['uses'] =~ KNOWN
         next
       end
@@ -174,7 +180,7 @@ plan.each_with_index do |step, i|
     shared.delete('RUSTUP_TOOLCHAIN')
   end
   run = step[:run]
-  # `rustup default` would change Rust for the whole Mac. Choose it for these steps only.
+  # `rustup default` would change Rust for the whole computer. Choose it for these steps only.
   if (rust = run[/\brustup default (\S+)/, 1])
     installed = `rustc +stable --version 2>/dev/null`[/\d+\.\d+\.\d+/]
     shared = shared.merge('RUSTUP_TOOLCHAIN' => rust == installed ? 'stable' : rust)
@@ -203,10 +209,10 @@ RUBY
 # Runs them on HEAD. The copy keeps its build folders, so later runs are faster.
 run_github_checks() {
   local cache copy free
-  cache="$HOME/.cache/ship/$(basename "$ROOT")-$(cd "$(git rev-parse --git-common-dir)" && pwd | shasum | cut -c1-8)"
+  cache="$HOME/.cache/ship/$(basename "$ROOT")-$(cd "$(git rev-parse --git-common-dir)" && pwd | git hash-object --stdin | cut -c1-8)"
   copy="$cache/copy"
   mkdir -p "$cache"
-  free="$(df -g "$cache" | awk 'NR==2 {print $4}')"
+  free="$(df -Pk "$cache" | awk 'NR==2 {print int($4 / 1048576)}')"
   [[ "$free" -ge 8 ]] || die "Only $free GB free. The checks need about 8 GB."
   [[ -d "$copy/.git" ]] || git clone -q --no-checkout "$ROOT" "$copy"
   git -C "$copy" fetch -q "$ROOT" HEAD
@@ -231,12 +237,19 @@ BASE="$(git symbolic-ref --short -q refs/remotes/origin/HEAD || true)"
 BASE="${BASE#origin/}"; BASE="${BASE:-main}"
 git rev-parse -q --verify "origin/$BASE" >/dev/null || die "origin/$BASE does not exist."
 
+is_windows() { [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* ]]; }
+
 # Sets RUN_CHECKS, and CHECK_PLAN to the list of what runs and what cannot.
 plan_checks() {
   local code=0
   RUN_CHECKS=false; CHECK_PLAN=""
   [[ "$CHECKS" == true ]] && compgen -G '.github/workflows/*.y*ml' >/dev/null || return 0
-  command -v ruby >/dev/null || die "The checks need ruby. Use --no-checks to go without them."
+  if is_windows || ! command -v ruby >/dev/null; then
+    # Left to the project's own tests, or to GitHub when there are none.
+    grep -lqs pull_request .github/workflows/*.y*ml || return 0
+    CHECK_PLAN="              NOT checked: GitHub's workflow steps ($(is_windows && echo "on Windows use WSL to run them" || echo "install ruby to run them"))"
+    return 0
+  fi
   CHECK_PLAN="$(github_checks list "$ROOT")" || code=$?
   case "$code" in
     0) RUN_CHECKS=true ;;
@@ -266,7 +279,7 @@ $CHECK_PLAN}"
   [[ "$DRY" == false ]] || { echo "$CHECK_PLAN"; exit 0; }
   [[ -z "$(git status --porcelain)" ]] || echo "  Uncommitted changes are not included: this checks the last commit."
   take_lock
-  step "Running GitHub's checks on this Mac ($(git rev-parse --short HEAD))"
+  step "Running GitHub's checks on this computer ($(git rev-parse --short HEAD))"
   run_github_checks
   echo "✓ Checks passed. Nothing was pushed."
   exit 0
@@ -339,7 +352,9 @@ find_check() {
   elif [[ -f pubspec.yaml && -d test ]]; then
     if grep -qE '^ +sdk: *flutter' pubspec.yaml; then echo "flutter test"; else echo "dart test"; fi
   elif [[ -d tests || -d test ]] && [[ -f pyproject.toml || -f requirements.txt || -f setup.py ]]; then
-    if [[ -x .venv/bin/python ]]; then echo ".venv/bin/python -m pytest"; else echo "python3 -m pytest"; fi
+    if [[ -x .venv/bin/python ]]; then echo ".venv/bin/python -m pytest"
+    elif is_windows; then echo "python -m pytest"
+    else echo "python3 -m pytest"; fi
   elif [[ -f Makefile ]] && grep -qE '^test:' Makefile; then echo "make test"
   fi
 }
@@ -542,13 +557,13 @@ if [[ -n "$CHANGES" && -z "$MSG" ]]; then
   die "There are uncommitted changes. Say what changed: ship \"your message\""
 fi
 
-# Whether GitHub checks pull requests here, whatever part of it can run on this Mac.
+# Whether GitHub checks pull requests here, whatever part of it can run on this computer.
 has_workflows() { [[ -n "$CHECK_PLAN" ]]; }
 
 # The workflow steps already include the usual tests; an explicit ship.check still runs.
 if [[ "$RUN_CHECKS" == true && -z "$(setting ship.check)" ]]; then CHECK_CMD=""; fi
 if [[ "$CHECKS" == false ]]; then CHECK_TEXT="SKIPPED (--no-checks)"
-elif [[ "$RUN_CHECKS" == true ]]; then CHECK_TEXT="${CHECK_CMD:+$CHECK_CMD; }GitHub's checks, on this Mac"
+elif [[ "$RUN_CHECKS" == true ]]; then CHECK_TEXT="${CHECK_CMD:+$CHECK_CMD; }GitHub's checks, on this computer"
 elif [[ "$SELF_CHECKED" == true ]]; then CHECK_TEXT="by the deploy script"
 else CHECK_TEXT="${CHECK_CMD:-no tests found here (set one: git config ship.check \"<command>\")}"; fi
 if [[ "$CHECKS" == true && "$USE_PR" == true ]] && has_workflows && [[ "$WAIT" == true || ( "$RUN_CHECKS" == false && "$SELF_CHECKED" == false && -z "$CHECK_CMD" ) ]]; then CHECK_TEXT="$CHECK_TEXT; then GitHub's own result"; fi
@@ -636,7 +651,7 @@ run_checks() {
   if [[ "$CHECKS" == false ]]; then CHECKED="$(git rev-parse HEAD)"; local_check; return 0; fi
   # With nothing new to merge they still run before a deploy that has no check of its own.
   if [[ "$RUN_CHECKS" == true ]] && [[ "$(git rev-list --count "origin/$BASE..HEAD")" != 0 || ( "$DEPLOYS" == true && "$SELF_CHECKED" == false ) || ( -n "$LOCAL_DEPLOY" && -z "$LOCAL_CHECK" ) ]]; then
-    step "Running GitHub's checks on this Mac"
+    step "Running GitHub's checks on this computer"
     run_github_checks
     CHECKED="$(git rev-parse HEAD)"
   fi

@@ -1,4 +1,6 @@
-S=$1; T=$S/t2; rm -rf $T; mkdir -p $T/bin $T/github.com; ship=$S/ship.new; export SHIP_POLL_SECONDS=0 T
+#!/usr/bin/env bash
+# Tests for GitHub's limits, with a fake gh. Run through tests/all.sh.
+S=$1; T=$S/t2; rm -rf $T; mkdir -p $T/bin $T/github.com $T/home; export HOME=$T/home; ship=$S/ship.new; export SHIP_POLL_SECONDS=0 T
 export GIT_CONFIG_GLOBAL=$T/gitconfig; for k in "user.name t" "user.email t@example.invalid" "init.defaultBranch main"; do git config --file $T/gitconfig $k; done
 cat > $T/bin/gh <<'G'
 #!/bin/bash
@@ -20,10 +22,10 @@ main() { git -C $T/github.com/$1.git log -1 --no-merges --format=%s main; }
 new bill billing; git config ship.localCheck "echo c >> $T/chk"; echo b > f; $ship -y one > $T/log 2>&1; ok "billing limit: checks, merges by PR, deploys here" '[ "$(main bill)" = one ] && [ -e $T/ci ] && [ -e $T/chk ] && [ -e $T/dep ] && grep -q "pr create" $T/gh.log'
 new bill2 billing; echo b > f; $ship -y one > $T/log 2>&1; ok "billing limit without localCheck: checks count as tested" '[ -e $T/dep ]'
 rm $T/dep; $ship -y > $T/log 2>&1; ok "rerun with nothing new deploys again" '[ -e $T/dep ]'
-new normal fine; echo b > f; $ship -y one > $T/log 2>&1; ok "no limit: merged, GitHub deploys, not this Mac" '[ "$(main normal)" = one ] && [ ! -e $T/dep ] && [ -e $T/ci ]'
+new normal fine; echo b > f; $ship -y one > $T/log 2>&1; ok "no limit: merged, GitHub deploys, not this computer" '[ "$(main normal)" = one ] && [ ! -e $T/dep ] && [ -e $T/ci ]'
 new rate ratelimit; echo b > f; $ship -y one > $T/log 2>&1; ok "rate limit: direct to main, deploys here" '[ "$(main rate)" = one ] && [ -e $T/dep ] && ! grep -q "pr merge" $T/gh.log'
 new auth authlimit; echo b > f; $ship -y one > $T/log 2>&1; ok "rate limit at login: same" '[ "$(main auth)" = one ] && [ -e $T/dep ]'
 new err broken; echo b > f; $ship -y one > $T/log 2>&1; ok "other GitHub error stops" '[ "$(main err)" = init ] && [ ! -e $T/dep ]'
 new red billing; echo bad > f; $ship -y one > $T/log 2>&1; ok "failing check: no PR, merge or deploy" '[ "$(main red)" = init ] && [ ! -e $T/dep ] && ! grep -q "pr create" $T/gh.log'
 new nod billing; echo b > f; $ship -y --no-deploy one > $T/log 2>&1; ok "--no-deploy never deploys" '[ "$(main nod)" = one ] && [ ! -e $T/dep ]'
-rm -rf ~/.cache/ship/{bill,bill2,normal,rate,auth,err,red,nod}-*; [ $bad = 0 ] && echo ALL OK || echo SOME BAD
+[ $bad = 0 ] && echo ALL OK || echo SOME BAD
